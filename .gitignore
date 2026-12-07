@@ -46,3 +46,17 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local secrets & signing keys (never commit)
+.env
+*.env
+secrets*.json
+key.properties
+android/key.properties
+*.jks
+*.keystore
+
+# Packaged mobile binaries
+*.apk
+*.aab
+*.ipa
