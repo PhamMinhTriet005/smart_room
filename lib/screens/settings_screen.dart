@@ -270,6 +270,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   DropdownButtonFormField<int>(
                     key: ValueKey<int>(_pollSeconds),
                     initialValue: _pollSeconds,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Polling Interval',
                       border: OutlineInputBorder(),
@@ -313,6 +314,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   DropdownButtonFormField<AppThemePreference>(
                     key: ValueKey<AppThemePreference>(_themePreference),
                     initialValue: _themePreference,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: 'Theme',
                       border: OutlineInputBorder(),
@@ -352,30 +354,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _ConnectionTestBanner(result: _testResult!),
             const SizedBox(height: 14),
           ],
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: actionsDisabled ? null : _runTestConnection,
-                  icon: _isTesting
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.network_check_outlined),
-                  label: Text(_isTesting ? 'Testing...' : 'Test Connection'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: actionsDisabled ? null : _saveSettings,
-                  icon: const Icon(Icons.save_outlined),
-                  label: Text(_isSaving ? 'Saving...' : 'Save Settings'),
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final testButton = OutlinedButton.icon(
+                onPressed: actionsDisabled ? null : _runTestConnection,
+                icon: _isTesting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.network_check_outlined),
+                label: Text(_isTesting ? 'Testing...' : 'Test Connection'),
+              );
+              final saveButton = FilledButton.icon(
+                onPressed: actionsDisabled ? null : _saveSettings,
+                icon: const Icon(Icons.save_outlined),
+                label: Text(_isSaving ? 'Saving...' : 'Save Settings'),
+              );
+
+              if (constraints.maxWidth < 360) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    testButton,
+                    const SizedBox(height: 10),
+                    saveButton,
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: testButton),
+                  const SizedBox(width: 12),
+                  Expanded(child: saveButton),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 24),
         ],

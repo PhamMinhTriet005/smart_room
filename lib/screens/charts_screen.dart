@@ -414,9 +414,12 @@ class _LegendItem extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 5),
-        Text(
-          dashed ? '$label (dashed)' : label,
-          style: Theme.of(context).textTheme.labelSmall,
+        Flexible(
+          child: Text(
+            dashed ? '$label (dashed)' : label,
+            style: Theme.of(context).textTheme.labelSmall,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
       ],
     );
