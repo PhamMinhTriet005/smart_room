@@ -5,8 +5,8 @@ import '../models/models.dart';
 import '../state/smart_room_controller.dart';
 import '../theme/app_theme.dart';
 
-/// Displays High Temperature (>30 C) alarms with severity, status, and ack.
-class AlertsScreen extends StatelessWidget {
+/// Displays High Temperature (>30 C) alarms with severity, timestamps, ack & clear.
+class AlertsScreen extends StatefulWidget {
   const AlertsScreen({
     super.key,
     required this.controller,
@@ -17,9 +17,34 @@ class AlertsScreen extends StatelessWidget {
   final void Function(String message, {bool isError}) onShowMessage;
 
   @override
+  State<AlertsScreen> createState() => _AlertsScreenState();
+}
+
+class _AlertsScreenState extends State<AlertsScreen> {
+  final Set<String> _busyAlarmIds = <String>{};
+
+  Future<void> _runAlarmAction(
+    String alarmId,
+    Future<CommandResult> Function() action,
+  ) async {
+    if (_busyAlarmIds.contains(alarmId)) return;
+    setState(() => _busyAlarmIds.add(alarmId));
+    try {
+      final result = await action();
+      if (!mounted) return;
+      widget.onShowMessage(result.message, isError: !result.success);
+    } finally {
+      if (mounted) {
+        setState(() => _busyAlarmIds.remove(alarmId));
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     final alarms = controller.alarms;
-    final activeCount = controller.activeUnacknowledgedAlarmCount;
+    final alarmError = controller.alarmErrorMessage;
 
     return RefreshIndicator(
       onRefresh: controller.refreshNow,
@@ -27,31 +52,48 @@ class AlertsScreen extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           _AlertsHeaderCard(
-            activeCount: activeCount,
+            unackCount: controller.activeUnacknowledgedAlarmCount,
+            activeCount: controller.activeAlarmCount,
+            hasActiveHighTempAlert: controller.hasActiveHighTempAlert,
             isMockMode: controller.isMockMode,
-            hasActiveAlert: controller.hasActiveHighTempAlert,
             onSimulateSpike: () async {
               await controller.triggerMockHighTempSpike();
-              onShowMessage('Simulated High Temperature (>30 °C) alarm.');
+              widget.onShowMessage(
+                'Simulated High Temperature (>30 °C) alarm.',
+              );
             },
             onCoolDown: () async {
               await controller.resetMockNormalTemperature();
-              onShowMessage('Simulated temperature drop (<=29 °C).');
+              widget.onShowMessage('Simulated temperature drop (<=29 °C).');
             },
           ),
+          if (alarmError != null) ...[
+            const SizedBox(height: 12),
+            _AlarmErrorCard(
+              message: alarmError,
+              onRetry: controller.refreshNow,
+            ),
+          ],
           const SizedBox(height: 14),
-          if (alarms.isEmpty)
+          if (alarms.isEmpty && alarmError == null)
             const _EmptyAlarmsCard()
           else
             for (final alarm in alarms) ...[
               _AlarmTileCard(
                 alarm: alarm,
+                isBusy: _busyAlarmIds.contains(alarm.id),
                 onAcknowledge:
                     alarm.isActiveUnacknowledged && alarm.canAcknowledge
-                    ? () async {
-                        final res = await controller.acknowledgeAlarm(alarm.id);
-                        onShowMessage(res.message, isError: !res.success);
-                      }
+                    ? () => _runAlarmAction(
+                        alarm.id,
+                        () => controller.acknowledgeAlarm(alarm.id),
+                      )
+                    : null,
+                onClear: !alarm.isCleared && alarm.canAcknowledge
+                    ? () => _runAlarmAction(
+                        alarm.id,
+                        () => controller.clearAlarm(alarm.id),
+                      )
                     : null,
               ),
               const SizedBox(height: 10),
@@ -65,22 +107,49 @@ class AlertsScreen extends StatelessWidget {
 
 class _AlertsHeaderCard extends StatelessWidget {
   const _AlertsHeaderCard({
+    required this.unackCount,
     required this.activeCount,
+    required this.hasActiveHighTempAlert,
     required this.isMockMode,
-    required this.hasActiveAlert,
     required this.onSimulateSpike,
     required this.onCoolDown,
   });
 
+  final int unackCount;
   final int activeCount;
+  final bool hasActiveHighTempAlert;
   final bool isMockMode;
-  final bool hasActiveAlert;
   final VoidCallback onSimulateSpike;
   final VoidCallback onCoolDown;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final warningColor = AppTheme.warningColorFor(Theme.of(context).brightness);
+
+    final bool hasUnack = unackCount > 0;
+    final bool hasActiveAck =
+        !hasUnack && (activeCount > 0 || hasActiveHighTempAlert);
+
+    final IconData icon;
+    final Color color;
+    final String title;
+
+    if (hasUnack) {
+      icon = Icons.notifications_active_outlined;
+      color = scheme.error;
+      title =
+          '$unackCount Unacknowledged High-Temp Alarm${unackCount == 1 ? '' : 's'}';
+    } else if (hasActiveAck) {
+      icon = Icons.warning_amber_rounded;
+      color = warningColor;
+      title = 'High-Temp Alarm Active (Acknowledged)';
+    } else {
+      icon = Icons.notifications_none_outlined;
+      color = scheme.primary;
+      title = 'All Clear · Threshold >30 °C';
+    }
+
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -89,18 +158,11 @@ class _AlertsHeaderCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(
-                  activeCount > 0
-                      ? Icons.notifications_active_outlined
-                      : Icons.notifications_none_outlined,
-                  color: activeCount > 0 ? scheme.error : scheme.primary,
-                ),
+                Icon(icon, color: color),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    activeCount > 0
-                        ? '$activeCount Active High-Temp Alarm${activeCount == 1 ? '' : 's'}'
-                        : 'All Clear · Threshold >30 °C',
+                    title,
                     style: Theme.of(context).textTheme.titleSmall
                         ?.copyWith(fontWeight: FontWeight.w700),
                   ),
@@ -124,7 +186,7 @@ class _AlertsHeaderCard extends StatelessWidget {
                     icon: const Icon(Icons.warning_amber_rounded),
                     label: const Text('Simulate High Temp Alarm'),
                   ),
-                  if (hasActiveAlert)
+                  if (hasActiveHighTempAlert)
                     OutlinedButton.icon(
                       onPressed: onCoolDown,
                       icon: const Icon(Icons.check_circle_outline),
@@ -140,26 +202,68 @@ class _AlertsHeaderCard extends StatelessWidget {
   }
 }
 
+class _AlarmErrorCard extends StatelessWidget {
+  const _AlarmErrorCard({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      color: scheme.errorContainer.withValues(alpha: 0.45),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: scheme.error),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: scheme.onErrorContainer),
+              ),
+            ),
+            TextButton(onPressed: onRetry, child: const Text('Retry')),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _AlarmTileCard extends StatelessWidget {
-  const _AlarmTileCard({required this.alarm, this.onAcknowledge});
+  const _AlarmTileCard({
+    required this.alarm,
+    required this.isBusy,
+    this.onAcknowledge,
+    this.onClear,
+  });
 
   final AlarmItem alarm;
+  final bool isBusy;
   final VoidCallback? onAcknowledge;
+  final VoidCallback? onClear;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    final brightness = Theme.of(context).brightness;
+    final fmt = DateFormat('dd/MM/yyyy HH:mm:ss');
 
     final statusColor = switch (alarm.status) {
       AlarmStatus.active => scheme.error,
-      AlarmStatus.acknowledged => AppTheme.warningColor,
-      AlarmStatus.cleared => AppTheme.onlineColor,
+      AlarmStatus.acknowledged => AppTheme.warningColorFor(brightness),
+      AlarmStatus.cleared => AppTheme.onlineColorFor(brightness),
     };
 
-    final timeFormatted = DateFormat.yMMMd().add_Hms().format(
-      alarm.createdAt.toLocal(),
-    );
+    final lastTriggered = alarm.lastTriggeredAt;
+    final hasSeparateLastTriggered =
+        lastTriggered != null &&
+        lastTriggered.difference(alarm.createdAt).inSeconds.abs() >= 2;
 
     return Card(
       child: Padding(
@@ -184,6 +288,7 @@ class _AlarmTileCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -221,26 +326,59 @@ class _AlarmTileCard extends StatelessWidget {
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                Text(
-                  timeFormatted,
-                  style: textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
               ],
             ),
+            const SizedBox(height: 6),
+            if (hasSeparateLastTriggered)
+              Text(
+                'Last triggered: ${fmt.format(lastTriggered.toLocal())}',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurface,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            Text(
+              'Started: ${fmt.format(alarm.createdAt.toLocal())}',
+              style: textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            if (alarm.acknowledgedAt != null)
+              Text(
+                'Acknowledged: ${fmt.format(alarm.acknowledgedAt!.toLocal())}',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            if (alarm.clearedAt != null)
+              Text(
+                'Cleared: ${fmt.format(alarm.clearedAt!.toLocal())}',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
             if (alarm.details != null) ...[
               const SizedBox(height: 6),
               Text(alarm.details!, style: textTheme.bodySmall),
             ],
-            if (onAcknowledge != null) ...[
+            if (onAcknowledge != null || onClear != null) ...[
               const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerRight,
-                child: FilledButton.tonal(
-                  onPressed: onAcknowledge,
-                  child: const Text('Acknowledge'),
-                ),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onClear != null)
+                    OutlinedButton(
+                      onPressed: isBusy ? null : onClear,
+                      child: const Text('Clear'),
+                    ),
+                  if (onAcknowledge != null)
+                    FilledButton.tonal(
+                      onPressed: isBusy ? null : onAcknowledge,
+                      child: Text(isBusy ? 'Working...' : 'Acknowledge'),
+                    ),
+                ],
               ),
             ],
           ],
@@ -269,6 +407,7 @@ class _EmptyAlarmsCard extends StatelessWidget {
             Text(
               'No High Temperature alarms recorded',
               style: Theme.of(context).textTheme.titleSmall,
+              textAlign: TextAlign.center,
             ),
             const SizedBox(height: 6),
             Text(

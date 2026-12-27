@@ -13,6 +13,7 @@ class StatusBadgeBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final onlineColor = AppTheme.onlineColorFor(Theme.of(context).brightness);
     final online = snapshot?.deviceOnline ?? false;
     final coreIotText = _coreIotStatusLabel();
     final fwText = snapshot?.firmwareVersion ?? '--';
@@ -30,12 +31,12 @@ class StatusBadgeBar extends StatelessWidget {
         _StatusChip(
           icon: online ? Icons.check_circle_outline : Icons.cloud_off_outlined,
           label: online ? 'Device ONLINE' : 'Device OFFLINE',
-          color: online ? AppTheme.onlineColor : scheme.error,
+          color: online ? onlineColor : scheme.error,
         ),
         _StatusChip(
           icon: Icons.cloud_done_outlined,
           label: 'CoreIOT: $coreIotText',
-          color: _coreIotStatusColor(scheme),
+          color: _coreIotStatusColor(scheme, onlineColor),
         ),
         _StatusChip(
           icon: Icons.memory_outlined,
@@ -60,7 +61,7 @@ class StatusBadgeBar extends StatelessWidget {
     return (snapshot?.coreIotConnected ?? false) ? 'CONNECTED' : 'OFFLINE';
   }
 
-  Color _coreIotStatusColor(ColorScheme scheme) {
+  Color _coreIotStatusColor(ColorScheme scheme, Color onlineColor) {
     if (mode == ConnectionMode.mockDemo) {
       return scheme.tertiary;
     }
@@ -69,7 +70,7 @@ class StatusBadgeBar extends StatelessWidget {
         !(snapshot?.cloudEnabled ?? false)) {
       return scheme.onSurfaceVariant;
     }
-    return connected ? AppTheme.onlineColor : scheme.error;
+    return connected ? onlineColor : scheme.error;
   }
 }
 
@@ -98,10 +99,13 @@ class _StatusChip extends StatelessWidget {
         children: [
           Icon(icon, size: 15, color: color),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelMedium
-                ?.copyWith(color: color, fontWeight: FontWeight.w600),
+          Flexible(
+            child: Text(
+              label,
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(color: color, fontWeight: FontWeight.w600),
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ),

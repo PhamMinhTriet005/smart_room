@@ -110,10 +110,15 @@ class _TelemetryGrid extends StatelessWidget {
     final hum = snapshot?.humidity;
     final predT = snapshot?.predTemperature5m;
     final predH = snapshot?.predHumidity5m;
+    final scaledLabel = MediaQuery.textScalerOf(context).scale(14);
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final itemWidth = (constraints.maxWidth - 12) / 2;
+        final singleColumn = constraints.maxWidth < 300 || scaledLabel > 20;
+        final itemWidth = singleColumn
+            ? constraints.maxWidth
+            : ((constraints.maxWidth - 12) / 2).clamp(0.0, double.infinity);
+
         return Wrap(
           spacing: 12,
           runSpacing: 12,
@@ -227,10 +232,13 @@ class _MockDemoCard extends StatelessWidget {
               children: [
                 Icon(Icons.science_outlined, color: scheme.tertiary),
                 const SizedBox(width: 8),
-                Text(
-                  'Mock Demo Simulator',
-                  style: Theme.of(context).textTheme.titleSmall
-                      ?.copyWith(fontWeight: FontWeight.w700),
+                Expanded(
+                  child: Text(
+                    'Mock Demo Simulator',
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),

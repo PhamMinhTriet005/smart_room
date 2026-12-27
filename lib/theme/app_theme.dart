@@ -9,8 +9,18 @@ class AppTheme {
   static const Color humidityColor = Color(0xFF0284C7);
   static const Color predictedTempColor = Color(0xFFF59E0B);
   static const Color predictedHumidityColor = Color(0xFF14B8A6);
-  static const Color onlineColor = Color(0xFF16A34A);
-  static const Color warningColor = Color(0xFFD97706);
+  static const Color onlineColor = Color(0xFF15803D);
+  static const Color onlineColorDark = Color(0xFF4ADE80);
+  static const Color warningColor = Color(0xFFB45309);
+  static const Color warningColorDark = Color(0xFFFBBF24);
+
+  /// WCAG-accessible online status color matching the active brightness.
+  static Color onlineColorFor(Brightness brightness) =>
+      brightness == Brightness.dark ? onlineColorDark : onlineColor;
+
+  /// WCAG-accessible warning status color matching the active brightness.
+  static Color warningColorFor(Brightness brightness) =>
+      brightness == Brightness.dark ? warningColorDark : warningColor;
 
   static ThemeData light() => _buildTheme(Brightness.light);
 

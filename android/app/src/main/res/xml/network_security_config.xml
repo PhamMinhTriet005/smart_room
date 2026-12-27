@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP for local LAN gateways (e.g. FastAPI on port 8000). -->
+    <base-config cleartextTrafficPermitted="true" />
+    <!-- Enforce HTTPS for CoreIOT Cloud so credentials and JWTs are never sent in plaintext. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">coreiot.io</domain>
+    </domain-config>
+</network-security-config>

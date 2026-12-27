@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Persistent top banner displayed when room temperature exceeds 30 C.
+/// Persistent top banner displayed when a High Temperature alarm is active.
 class HighTempBanner extends StatelessWidget {
   const HighTempBanner({
     super.key,
@@ -16,9 +16,7 @@ class HighTempBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final tempText = temperature == null
-        ? '> 30 °C'
-        : '${temperature!.toStringAsFixed(1)} °C';
+    final message = _buildMessage();
 
     return Material(
       color: scheme.errorContainer,
@@ -34,7 +32,7 @@ class HighTempBanner extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'High Temperature Alert ($tempText > 30 °C)',
+                message,
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: scheme.onErrorContainer,
                   fontWeight: FontWeight.w600,
@@ -59,5 +57,16 @@ class HighTempBanner extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  String _buildMessage() {
+    final temp = temperature;
+    if (temp != null && temp.isFinite) {
+      if (temp > 30.0) {
+        return 'High Temperature Alert (${temp.toStringAsFixed(1)} °C > 30 °C)';
+      }
+      return 'High Temperature Alarm Active (${temp.toStringAsFixed(1)} °C · clears ≤29 °C)';
+    }
+    return 'High Temperature Alarm Active (> 30 °C)';
   }
 }

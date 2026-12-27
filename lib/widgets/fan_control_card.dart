@@ -25,13 +25,22 @@ class FanControlCard extends StatefulWidget {
 
 class _FanControlCardState extends State<FanControlCard> {
   double? _draggingSpeed;
+  double? _pendingSpeed;
 
   @override
   void didUpdateWidget(covariant FanControlCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.isBusy &&
-        _draggingSpeed != null &&
-        widget.snapshot?.fanSpeed != oldWidget.snapshot?.fanSpeed) {
+    final online = widget.snapshot?.deviceOnline ?? false;
+    final mode = widget.snapshot?.mode ?? FanMode.auto;
+    final manualPossible = online && mode == FanMode.manual;
+
+    if (!manualPossible) {
+      _draggingSpeed = null;
+      _pendingSpeed = null;
+    } else if (!widget.isBusy && oldWidget.isBusy) {
+      _pendingSpeed = null;
+    } else if (widget.snapshot?.fanSpeed != oldWidget.snapshot?.fanSpeed) {
+      _pendingSpeed = null;
       _draggingSpeed = null;
     }
   }
@@ -43,11 +52,12 @@ class _FanControlCardState extends State<FanControlCard> {
     final mode = snapshot?.mode ?? FanMode.auto;
     final fanOn = snapshot?.fanOn ?? false;
     final currentSpeed = snapshot?.fanSpeed ?? 0;
-    final sliderValue = (_draggingSpeed ?? currentSpeed.toDouble()).clamp(
-      0.0,
-      100.0,
-    );
     final manualEnabled = online && mode == FanMode.manual && !widget.isBusy;
+    final sliderValue =
+        (_draggingSpeed ?? _pendingSpeed ?? currentSpeed.toDouble()).clamp(
+          0.0,
+          100.0,
+        );
 
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
@@ -61,21 +71,29 @@ class _FanControlCardState extends State<FanControlCard> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    Icon(
-                      fanOn ? Icons.toys_outlined : Icons.mode_fan_off_outlined,
-                      color: fanOn ? scheme.primary : scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Fan Control',
-                      style: textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
+                Expanded(
+                  child: Row(
+                    children: [
+                      Icon(
+                        fanOn
+                            ? Icons.toys_outlined
+                            : Icons.mode_fan_off_outlined,
+                        color: fanOn ? scheme.primary : scheme.onSurfaceVariant,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'Fan Control',
+                          style: textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
+                const SizedBox(width: 8),
                 Chip(
                   label: Text(
                     fanOn ? 'ON · $currentSpeed%' : 'OFF · 0%',
@@ -132,12 +150,16 @@ class _FanControlCardState extends State<FanControlCard> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'PWM Fan Speed',
-                  style: textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w600,
+                Expanded(
+                  child: Text(
+                    'PWM Fan Speed',
+                    style: textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
+                const SizedBox(width: 8),
                 Text(
                   '${sliderValue.round()}%',
                   style: textTheme.titleSmall?.copyWith(
@@ -160,7 +182,12 @@ class _FanControlCardState extends State<FanControlCard> {
                   : null,
               onChangeEnd: manualEnabled
                   ? (val) {
-                      setState(() => _draggingSpeed = null);
+                      final clamped = FanPwmPolicy.clampManualSpeed(val.round())
+                          .toDouble();
+                      setState(() {
+                        _draggingSpeed = null;
+                        _pendingSpeed = clamped;
+                      });
                       widget.onSpeedChanged(val.round());
                     }
                   : null,

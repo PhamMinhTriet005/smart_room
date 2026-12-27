@@ -25,13 +25,16 @@ class ChartsScreen extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                'Telemetry Trends',
-                style: Theme.of(context).textTheme.titleMedium
-                    ?.copyWith(fontWeight: FontWeight.w700),
+              Expanded(
+                child: Text(
+                  'Telemetry Trends',
+                  style: Theme.of(context).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
+              const SizedBox(width: 8),
               SegmentedButton<ChartTimeWindow>(
                 segments: const <ButtonSegment<ChartTimeWindow>>[
                   ButtonSegment<ChartTimeWindow>(
@@ -155,35 +158,65 @@ class _TelemetryLineChartCard extends StatelessWidget {
     for (final p in points) {
       final minutesFromStart =
           (p.timestamp.millisecondsSinceEpoch - baseMs) / 60000.0;
+      if (!minutesFromStart.isFinite) continue;
       final actual = actualSelector(p);
-      if (actual != null) {
+      if (actual != null && actual.isFinite) {
         actualSpots.add(FlSpot(minutesFromStart, actual));
       }
       final pred = predictedSelector(p);
-      if (pred != null) {
+      if (pred != null && pred.isFinite) {
         predictedSpots.add(FlSpot(minutesFromStart, pred));
       }
+    }
+
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    if (actualSpots.isEmpty && predictedSpots.isEmpty) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Waiting for valid readings...',
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
     }
 
     final allY = <double>[
       for (final s in actualSpots) s.y,
       for (final s in predictedSpots) s.y,
-      ?thresholdValue,
+      if (thresholdValue != null && thresholdValue!.isFinite) thresholdValue!,
     ];
 
-    final minY = allY.isEmpty
-        ? 0.0
-        : (allY.reduce(math.min) - 2.0).floorToDouble();
-    final maxY = allY.isEmpty
-        ? 100.0
-        : (allY.reduce(math.max) + 2.0).ceilToDouble();
-    final maxX = math.max(
-      1.0,
-      (points.last.timestamp.millisecondsSinceEpoch - baseMs) / 60000.0,
-    );
+    final minY = (allY.reduce(math.min) - 2.0).floorToDouble();
+    var maxY = (allY.reduce(math.max) + 2.0).ceilToDouble();
+    if (maxY <= minY) {
+      maxY = minY + 4.0;
+    }
+    final yInterval = math.max(1.0, ((maxY - minY) / 4).ceilToDouble());
 
-    final scheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
+    final spanMinutes =
+        (points.last.timestamp.millisecondsSinceEpoch - baseMs) / 60000.0;
+    final hasSpan = spanMinutes.isFinite && spanMinutes > 0.05;
+    final minX = hasSpan ? 0.0 : -0.5;
+    final maxX = hasSpan ? spanMinutes : 0.5;
+    final xInterval = hasSpan ? math.max(0.5, spanMinutes / 3) : 1.0;
 
     return Card(
       child: Padding(
@@ -221,7 +254,7 @@ class _TelemetryLineChartCard extends StatelessWidget {
               height: 210,
               child: LineChart(
                 LineChartData(
-                  minX: 0,
+                  minX: minX,
                   maxX: maxX,
                   minY: minY,
                   maxY: maxY,
@@ -229,6 +262,7 @@ class _TelemetryLineChartCard extends StatelessWidget {
                   gridData: FlGridData(
                     show: true,
                     drawVerticalLine: false,
+                    horizontalInterval: yInterval,
                     getDrawingHorizontalLine: (_) => FlLine(
                       color: scheme.outlineVariant.withValues(alpha: 0.45),
                       strokeWidth: 1,
@@ -241,7 +275,8 @@ class _TelemetryLineChartCard extends StatelessWidget {
                       bottom: BorderSide(color: scheme.outlineVariant),
                     ),
                   ),
-                  extraLinesData: thresholdValue == null
+                  extraLinesData:
+                      thresholdValue == null || !thresholdValue!.isFinite
                       ? const ExtraLinesData()
                       : ExtraLinesData(
                           horizontalLines: <HorizontalLine>[
@@ -264,8 +299,11 @@ class _TelemetryLineChartCard extends StatelessWidget {
                       sideTitles: SideTitles(
                         showTitles: true,
                         reservedSize: 42,
+                        interval: yInterval,
+                        maxIncluded: false,
                         getTitlesWidget: (value, meta) => SideTitleWidget(
                           meta: meta,
+                          fitInside: SideTitleFitInsideData.fromTitleMeta(meta),
                           child: Text(
                             value.toStringAsFixed(0),
                             style: textTheme.labelSmall,
@@ -277,13 +315,17 @@ class _TelemetryLineChartCard extends StatelessWidget {
                       sideTitles: SideTitles(
                         showTitles: true,
                         reservedSize: 28,
-                        interval: math.max(1.0, maxX / 3),
+                        interval: xInterval,
+                        maxIncluded: false,
                         getTitlesWidget: (value, meta) {
                           final ts = DateTime.fromMillisecondsSinceEpoch(
-                            baseMs + (value * 60000).round(),
+                            baseMs + (hasSpan ? (value * 60000).round() : 0),
                           ).toLocal();
                           return SideTitleWidget(
                             meta: meta,
+                            fitInside: SideTitleFitInsideData.fromTitleMeta(
+                              meta,
+                            ),
                             child: Text(
                               DateFormat('HH:mm').format(ts),
                               style: textTheme.labelSmall,
@@ -299,7 +341,7 @@ class _TelemetryLineChartCard extends StatelessWidget {
                       getTooltipItems: (touchedSpots) {
                         return touchedSpots
                             .map((spot) {
-                              final isPred = spot.barIndex == 1;
+                              final isPred = spot.bar.color == predictedColor;
                               return LineTooltipItem(
                                 '${isPred ? 'Pred' : 'Actual'}: ${spot.y.toStringAsFixed(1)} $unit',
                                 TextStyle(
@@ -317,9 +359,10 @@ class _TelemetryLineChartCard extends StatelessWidget {
                     LineChartBarData(
                       spots: actualSpots,
                       isCurved: true,
+                      preventCurveOverShooting: true,
                       color: actualColor,
                       barWidth: 2.5,
-                      dotData: const FlDotData(show: false),
+                      dotData: FlDotData(show: actualSpots.length == 1),
                       belowBarData: BarAreaData(
                         show: true,
                         color: actualColor.withValues(alpha: 0.12),
@@ -329,10 +372,11 @@ class _TelemetryLineChartCard extends StatelessWidget {
                       LineChartBarData(
                         spots: predictedSpots,
                         isCurved: true,
+                        preventCurveOverShooting: true,
                         color: predictedColor,
                         barWidth: 2.2,
                         dashArray: <int>[6, 4],
-                        dotData: const FlDotData(show: false),
+                        dotData: FlDotData(show: predictedSpots.length == 1),
                       ),
                   ],
                 ),
