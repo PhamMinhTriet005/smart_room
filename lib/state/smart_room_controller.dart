@@ -37,19 +37,28 @@ class SmartRoomController extends ChangeNotifier {
   SmartRoomService? _service;
   Timer? _pollTimer;
   Timer? _delayedRefreshTimer;
+  Future<void>? _initFuture;
+  Future<void> _settingsQueue = Future<void>.value();
 
   TelemetrySnapshot? _snapshot;
   List<TelemetryPoint> _history = <TelemetryPoint>[];
   ChartTimeWindow _selectedWindow = ChartTimeWindow.last15Minutes;
   List<AlarmItem> _alarms = <AlarmItem>[];
 
+  int _sessionGeneration = 0;
+  int _commandRevision = 0;
+  int _windowRequestSeq = 0;
+
   bool _initialized = false;
   bool _isLoading = true;
   bool _isRefreshing = false;
   bool _isCommandBusy = false;
   bool _bannerDismissed = false;
+  bool _wasHighTempAlert = false;
+  bool _appPaused = false;
   bool _disposed = false;
   String? _errorMessage;
+  String? _alarmErrorMessage;
   int _lastManualSpeed = FanPwmPolicy.defaultManualSpeed;
 
   AppSettings get settings => _settings;
@@ -61,95 +70,170 @@ class SmartRoomController extends ChangeNotifier {
   bool get isRefreshing => _isRefreshing;
   bool get isCommandBusy => _isCommandBusy;
   String? get errorMessage => _errorMessage;
+  String? get alarmErrorMessage => _alarmErrorMessage;
   bool get isMockMode => _settings.connectionMode == ConnectionMode.mockDemo;
 
   List<TelemetryPoint> get filteredHistory {
-    final cutoff = DateTime.now().subtract(_selectedWindow.duration);
+    if (_history.isEmpty) {
+      return const <TelemetryPoint>[];
+    }
+    final now = DateTime.now();
+    final latest = _history.last.timestamp;
+    // Anchor to latest telemetry timestamp if device/server clock lags or leads.
+    final reference = latest.isBefore(now) ? latest : now;
+    final cutoff = reference.subtract(_selectedWindow.duration);
     return _history
         .where((p) => !p.timestamp.isBefore(cutoff))
         .toList(growable: false);
   }
 
+  int get activeAlarmCount => _alarms.where((a) => !a.isCleared).length;
+
   int get activeUnacknowledgedAlarmCount =>
       _alarms.where((a) => a.isActiveUnacknowledged).length;
 
   bool get hasActiveHighTempAlert =>
-      _alarms.any((a) => !a.isCleared) ||
+      _alarms.any((a) => !a.isCleared && a.isHighTemperature) ||
       ((_snapshot?.temperature ?? 0) > LocalAlarmTracker.highTempTriggerC);
 
   bool get shouldShowHighTempBanner =>
       !_bannerDismissed && hasActiveHighTempAlert;
 
   /// Loads persisted settings, creates the active service, and starts polling.
-  Future<void> initialize() async {
-    if (_initialized || _disposed) return;
+  /// Safe to call multiple times concurrently (re-entrancy guarded).
+  Future<void> initialize() {
+    if (_initialized || _disposed) {
+      return Future<void>.value();
+    }
+    return _initFuture ??= _performInitialize();
+  }
+
+  Future<void> _performInitialize() async {
     _isLoading = true;
-    notifyListeners();
+    _safeNotify();
 
-    _settings = await _storage.loadSettings();
-    final tokens = await _storage.loadTokens();
-    await _alertNotifier.initialize();
-    _rebuildService(_settings, tokens);
+    try {
+      final loadedSettings = await _storage.loadSettings();
+      if (_disposed) return;
 
-    _initialized = true;
-    await refreshNow();
-    _startPollingTimer();
+      final tokens = await _storage.loadTokens();
+      if (_disposed) return;
+
+      _settings = loadedSettings;
+      if (_settings.notificationsEnabled) {
+        await _alertNotifier.initialize();
+        if (_disposed) return;
+      }
+
+      _rebuildService(_settings, tokens);
+      _initialized = true;
+
+      await refreshNow(force: true);
+      if (_disposed) return;
+      _startPollingTimer();
+    } catch (e) {
+      if (!_disposed) {
+        _errorMessage = 'Failed to initialize SmartRoom: $e';
+        _isLoading = false;
+        _initialized = true;
+        _safeNotify();
+      }
+    } finally {
+      _initFuture = null;
+    }
+  }
+
+  /// Pauses or resumes periodic polling when app lifecycle changes.
+  void setAppPaused(bool paused) {
+    if (_disposed || _appPaused == paused) return;
+    _appPaused = paused;
+    if (paused) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _delayedRefreshTimer?.cancel();
+      _delayedRefreshTimer = null;
+    } else if (_initialized) {
+      _startPollingTimer();
+      refreshNow();
+    }
   }
 
   /// Refreshes latest telemetry, chart history, and alarms.
-  Future<void> refreshNow() async {
+  Future<void> refreshNow({bool force = false}) async {
     final service = _service;
-    if (service == null || _isRefreshing || _disposed) return;
+    if (service == null || _disposed) return;
+    if (_isRefreshing && !force) return;
+
+    final gen = _sessionGeneration;
+    final cmdRev = _commandRevision;
 
     _isRefreshing = true;
     if (_snapshot == null) {
       _isLoading = true;
     }
-    notifyListeners();
+    _safeNotify();
 
     try {
       final latest = await service.fetchLatest();
-      if (_disposed) return;
+      if (_disposed || gen != _sessionGeneration) return;
 
-      _snapshot = latest;
-      if (latest.mode == FanMode.manual && latest.fanSpeed > 0) {
-        _lastManualSpeed = latest.fanSpeed;
+      if (cmdRev == _commandRevision) {
+        _snapshot = latest;
+        if (latest.mode == FanMode.manual && latest.fanSpeed > 0) {
+          _lastManualSpeed = latest.fanSpeed;
+        }
+      } else if (_snapshot != null) {
+        // Preserve newer optimistic/confirmed control state while updating sensors.
+        _snapshot = latest.copyWith(
+          mode: _snapshot!.mode,
+          fanOn: _snapshot!.fanOn,
+          fanSpeed: _snapshot!.fanSpeed,
+        );
+      } else {
+        _snapshot = latest;
       }
       _errorMessage = null;
 
-      await _refreshHistory(service, latest);
-      if (_disposed) return;
+      await _refreshHistory(service, latest, gen);
+      if (_disposed || gen != _sessionGeneration) return;
 
-      await _refreshAlarms(service, latest);
+      await _refreshAlarms(service, latest, gen);
+      if (_disposed || gen != _sessionGeneration) return;
+
+      _syncBannerResetState();
     } on SmartRoomApiException catch (e) {
-      if (_disposed) return;
+      if (_disposed || gen != _sessionGeneration) return;
       _errorMessage = e.message;
       _markOfflineOnError();
     } catch (e) {
-      if (_disposed) return;
+      if (_disposed || gen != _sessionGeneration) return;
       _errorMessage = 'Connection error: $e';
       _markOfflineOnError();
     } finally {
-      if (!_disposed) {
+      if (!_disposed && gen == _sessionGeneration) {
         _isLoading = false;
         _isRefreshing = false;
-        notifyListeners();
+        _safeNotify();
       }
     }
   }
 
   Future<void> setChartWindow(ChartTimeWindow window) async {
-    if (_selectedWindow == window) return;
+    if (_disposed || _selectedWindow == window) return;
     _selectedWindow = window;
-    notifyListeners();
+    final seq = ++_windowRequestSeq;
+    final gen = _sessionGeneration;
+    _safeNotify();
 
     final service = _service;
-    if (service == null || _disposed) return;
+    if (service == null) return;
     try {
       final points = await service.fetchHistory(window);
-      if (_disposed) return;
+      if (_disposed || gen != _sessionGeneration || seq != _windowRequestSeq) {
+        return;
+      }
       _mergeHistoryPoints(points);
-      notifyListeners();
+      _safeNotify();
     } catch (_) {
       // Keep buffered history if history fetch fails transiently.
     }
@@ -157,7 +241,7 @@ class SmartRoomController extends ChangeNotifier {
 
   Future<CommandResult> setMode(FanMode mode) async {
     final service = _service;
-    if (service == null) {
+    if (service == null || _disposed) {
       return const CommandResult(
         success: false,
         message: 'Service is not initialized.',
@@ -175,7 +259,7 @@ class SmartRoomController extends ChangeNotifier {
 
   Future<CommandResult> setFan(bool on) async {
     final service = _service;
-    if (service == null) {
+    if (service == null || _disposed) {
       return const CommandResult(
         success: false,
         message: 'Service is not initialized.',
@@ -198,7 +282,7 @@ class SmartRoomController extends ChangeNotifier {
 
   Future<CommandResult> setFanSpeed(int requestedPercent) async {
     final service = _service;
-    if (service == null) {
+    if (service == null || _disposed) {
       return const CommandResult(
         success: false,
         message: 'Service is not initialized.',
@@ -206,10 +290,6 @@ class SmartRoomController extends ChangeNotifier {
     }
 
     final clamped = FanPwmPolicy.clampManualSpeed(requestedPercent);
-    if (clamped > 0) {
-      _lastManualSpeed = clamped;
-    }
-
     final wasRaised = requestedPercent > 0 && requestedPercent < 40;
     final msg = wasRaised
         ? 'Fan PWM set to $clamped% (raised to 40% min start speed)'
@@ -225,23 +305,30 @@ class SmartRoomController extends ChangeNotifier {
       successMessage: msg,
       scheduleFollowUpRefresh:
           _settings.connectionMode == ConnectionMode.coreIotCloud,
+      onSucceeded: () {
+        if (clamped > 0) {
+          _lastManualSpeed = clamped;
+        }
+      },
     );
   }
 
   Future<CommandResult> acknowledgeAlarm(String alarmId) async {
     final service = _service;
-    if (service == null) {
+    if (service == null || _disposed) {
       return const CommandResult(
         success: false,
         message: 'Service is not initialized.',
       );
     }
+    final gen = _sessionGeneration;
 
     try {
       await service.acknowledgeAlarm(alarmId);
-      if (_disposed) {
+      if (_disposed || gen != _sessionGeneration) {
         return const CommandResult(success: false, message: 'Cancelled');
       }
+      _commandRevision++;
       _alarms = _alarms
           .map(
             (a) => a.id == alarmId
@@ -252,7 +339,7 @@ class SmartRoomController extends ChangeNotifier {
                 : a,
           )
           .toList(growable: false);
-      notifyListeners();
+      _safeNotify();
       return const CommandResult(success: true, message: 'Alarm acknowledged.');
     } on SmartRoomApiException catch (e) {
       return CommandResult(success: false, message: e.message);
@@ -264,47 +351,127 @@ class SmartRoomController extends ChangeNotifier {
     }
   }
 
+  Future<CommandResult> clearAlarm(String alarmId) async {
+    final service = _service;
+    if (service == null || _disposed) {
+      return const CommandResult(
+        success: false,
+        message: 'Service is not initialized.',
+      );
+    }
+    final gen = _sessionGeneration;
+
+    try {
+      await service.clearAlarm(alarmId);
+      if (_disposed || gen != _sessionGeneration) {
+        return const CommandResult(success: false, message: 'Cancelled');
+      }
+      _commandRevision++;
+      _alarms = _alarms
+          .map(
+            (a) => a.id == alarmId
+                ? a.copyWith(
+                    status: AlarmStatus.cleared,
+                    clearedAt: DateTime.now(),
+                  )
+                : a,
+          )
+          .toList(growable: false);
+      _notifiedAlarmIds.remove(alarmId);
+      _syncBannerResetState();
+      _safeNotify();
+      return const CommandResult(success: true, message: 'Alarm cleared.');
+    } on SmartRoomApiException catch (e) {
+      return CommandResult(success: false, message: e.message);
+    } catch (e) {
+      return CommandResult(
+        success: false,
+        message: 'Failed to clear alarm: $e',
+      );
+    }
+  }
+
   void dismissBanner() {
-    if (_bannerDismissed) return;
+    if (_disposed || _bannerDismissed) return;
     _bannerDismissed = true;
-    notifyListeners();
+    _safeNotify();
   }
 
   /// Saves updated settings, resets history/service if connection changed, and polls.
-  Future<void> updateSettings(AppSettings next) async {
+  /// Calls are serialized to avoid out-of-order persistence or service swaps.
+  Future<void> updateSettings(AppSettings next) {
+    final completer = Completer<void>();
+    _settingsQueue = _settingsQueue.then((_) async {
+      try {
+        await _applySettingsUpdate(next);
+        completer.complete();
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> _applySettingsUpdate(AppSettings next) async {
+    if (_disposed) return;
+
+    final previous = _settings;
     final connectionChanged =
-        next.connectionMode != _settings.connectionMode ||
-        next.normalizedCoreIotBaseUrl != _settings.normalizedCoreIotBaseUrl ||
-        next.coreIotDeviceId.trim() != _settings.coreIotDeviceId.trim() ||
-        next.coreIotUsername.trim() != _settings.coreIotUsername.trim() ||
-        next.coreIotPassword != _settings.coreIotPassword ||
-        next.normalizedGatewayBaseUrl != _settings.normalizedGatewayBaseUrl;
+        next.connectionMode != previous.connectionMode ||
+        next.normalizedCoreIotBaseUrl != previous.normalizedCoreIotBaseUrl ||
+        next.coreIotDeviceId.trim() != previous.coreIotDeviceId.trim() ||
+        next.coreIotUsername.trim() != previous.coreIotUsername.trim() ||
+        next.coreIotPassword != previous.coreIotPassword ||
+        next.normalizedGatewayBaseUrl != previous.normalizedGatewayBaseUrl;
 
     _settings = next;
     await _storage.saveSettings(next);
+    if (_disposed) return;
+
+    if (next.notificationsEnabled && !previous.notificationsEnabled) {
+      await _alertNotifier.initialize();
+      if (_disposed) return;
+    }
 
     if (connectionChanged) {
+      _sessionGeneration++;
+      _delayedRefreshTimer?.cancel();
+      _delayedRefreshTimer = null;
+      _isRefreshing = false;
+      _isCommandBusy = false;
+      _lastManualSpeed = FanPwmPolicy.defaultManualSpeed;
+
       await _storage.clearTokens();
+      if (_disposed) return;
+
       _snapshot = null;
       _history = <TelemetryPoint>[];
       _alarms = <AlarmItem>[];
       _notifiedAlarmIds.clear();
       _bannerDismissed = false;
+      _wasHighTempAlert = false;
       _errorMessage = null;
+      _alarmErrorMessage = null;
       _rebuildService(next, const AuthTokens());
     }
 
-    _startPollingTimer();
-    notifyListeners();
+    if (!_appPaused) {
+      _startPollingTimer();
+    }
+    _safeNotify();
 
     if (connectionChanged) {
-      await refreshNow();
+      await refreshNow(force: true);
     }
   }
 
-  /// Tests candidate settings without overwriting the currently active session.
+  /// Tests candidate settings without mutating the active session or stored JWTs.
   Future<ConnectionTestResult> testConnection(AppSettings candidate) async {
-    final tempService = _createService(candidate, const AuthTokens());
+    final tempService = _createService(
+      candidate,
+      const AuthTokens(),
+      persistTokens: false,
+    );
     try {
       return await tempService.testConnection();
     } finally {
@@ -315,26 +482,42 @@ class SmartRoomController extends ChangeNotifier {
   /// Triggers a >30 C spike in Mock Demo Mode to verify controls and alerts.
   Future<void> triggerMockHighTempSpike() async {
     final service = _service;
-    if (service is! MockSmartRoomService) return;
+    if (service is! MockSmartRoomService || _disposed) return;
+    final gen = _sessionGeneration;
     _bannerDismissed = false;
+
     final latest = await service.triggerHighTemperatureSpike();
-    if (_disposed) return;
+    if (_disposed || gen != _sessionGeneration) return;
+
     _snapshot = latest;
-    await _refreshHistory(service, latest);
-    await _refreshAlarms(service, latest);
-    notifyListeners();
+    await _refreshHistory(service, latest, gen);
+    if (_disposed || gen != _sessionGeneration) return;
+
+    await _refreshAlarms(service, latest, gen);
+    if (_disposed || gen != _sessionGeneration) return;
+
+    _syncBannerResetState();
+    _safeNotify();
   }
 
   /// Restores normal temperature (<=29 C) in Mock Demo Mode to clear alarms.
   Future<void> resetMockNormalTemperature() async {
     final service = _service;
-    if (service is! MockSmartRoomService) return;
+    if (service is! MockSmartRoomService || _disposed) return;
+    final gen = _sessionGeneration;
+
     final latest = await service.normalizeTemperature();
-    if (_disposed) return;
+    if (_disposed || gen != _sessionGeneration) return;
+
     _snapshot = latest;
-    await _refreshHistory(service, latest);
-    await _refreshAlarms(service, latest);
-    notifyListeners();
+    await _refreshHistory(service, latest, gen);
+    if (_disposed || gen != _sessionGeneration) return;
+
+    await _refreshAlarms(service, latest, gen);
+    if (_disposed || gen != _sessionGeneration) return;
+
+    _syncBannerResetState();
+    _safeNotify();
   }
 
   Future<CommandResult> _runCommand({
@@ -342,7 +525,11 @@ class SmartRoomController extends ChangeNotifier {
     required TelemetrySnapshot? optimisticSnapshot,
     required String successMessage,
     required bool scheduleFollowUpRefresh,
+    VoidCallback? onSucceeded,
   }) async {
+    if (_disposed) {
+      return const CommandResult(success: false, message: 'Cancelled');
+    }
     if (_isCommandBusy) {
       return const CommandResult(
         success: false,
@@ -350,15 +537,18 @@ class SmartRoomController extends ChangeNotifier {
       );
     }
 
+    final gen = _sessionGeneration;
     _isCommandBusy = true;
-    notifyListeners();
+    _safeNotify();
 
     try {
       final returned = await action();
-      if (_disposed) {
+      if (_disposed || gen != _sessionGeneration) {
         return const CommandResult(success: false, message: 'Cancelled');
       }
 
+      _commandRevision++;
+      onSucceeded?.call();
       if (returned != null) {
         _snapshot = returned;
       } else if (optimisticSnapshot != null) {
@@ -366,12 +556,13 @@ class SmartRoomController extends ChangeNotifier {
       }
       _errorMessage = null;
 
-      if (scheduleFollowUpRefresh) {
+      if (scheduleFollowUpRefresh && !_appPaused) {
         _delayedRefreshTimer?.cancel();
-        _delayedRefreshTimer = Timer(
-          const Duration(milliseconds: 1200),
-          refreshNow,
-        );
+        _delayedRefreshTimer = Timer(const Duration(milliseconds: 3500), () {
+          if (!_disposed && gen == _sessionGeneration && !_appPaused) {
+            refreshNow();
+          }
+        });
       }
       return CommandResult(success: true, message: successMessage);
     } on SmartRoomApiException catch (e) {
@@ -379,9 +570,9 @@ class SmartRoomController extends ChangeNotifier {
     } catch (e) {
       return CommandResult(success: false, message: 'Command failed: $e');
     } finally {
-      if (!_disposed) {
+      if (!_disposed && gen == _sessionGeneration) {
         _isCommandBusy = false;
-        notifyListeners();
+        _safeNotify();
       }
     }
   }
@@ -389,15 +580,19 @@ class SmartRoomController extends ChangeNotifier {
   Future<void> _refreshHistory(
     SmartRoomService service,
     TelemetrySnapshot latest,
+    int gen,
   ) async {
     try {
       final points = await service.fetchHistory(_selectedWindow);
+      if (_disposed || gen != _sessionGeneration) return;
       if (points.isNotEmpty) {
         _mergeHistoryPoints(points);
       }
     } catch (_) {
       // Fallback to appending the latest point below.
     }
+    if (_disposed || gen != _sessionGeneration) return;
+
     final latestPoint = latest.toTelemetryPoint();
     if (latestPoint != null) {
       _mergeHistoryPoints(<TelemetryPoint>[latestPoint]);
@@ -410,12 +605,22 @@ class SmartRoomController extends ChangeNotifier {
         point.timestamp.millisecondsSinceEpoch: point,
     };
     for (final point in incoming) {
-      byTimestamp[point.timestamp.millisecondsSinceEpoch] = point;
+      final key = point.timestamp.millisecondsSinceEpoch;
+      final existing = byTimestamp[key];
+      byTimestamp[key] = existing == null ? point : existing.mergeWith(point);
     }
     final sorted = byTimestamp.values.toList()
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    final cutoff = DateTime.now().subtract(const Duration(hours: 2));
+    if (sorted.isEmpty) {
+      _history = const <TelemetryPoint>[];
+      return;
+    }
+
+    final now = DateTime.now();
+    final latest = sorted.last.timestamp;
+    final reference = latest.isBefore(now) ? latest : now;
+    final cutoff = reference.subtract(const Duration(hours: 2));
     _history = sorted
         .where((p) => !p.timestamp.isBefore(cutoff))
         .toList(growable: false);
@@ -424,11 +629,23 @@ class SmartRoomController extends ChangeNotifier {
   Future<void> _refreshAlarms(
     SmartRoomService service,
     TelemetrySnapshot latest,
+    int gen,
   ) async {
+    final alarmCmdRev = _commandRevision;
     try {
       final fetched = await service.fetchAlarms();
-      if (_disposed) return;
+      if (_disposed || gen != _sessionGeneration) return;
+      if (alarmCmdRev != _commandRevision) return;
+
       _alarms = fetched;
+      _alarmErrorMessage = null;
+
+      // Prune cleared/absent alarm IDs so the dedup set stays bounded.
+      final activeIds = fetched
+          .where((a) => !a.isCleared)
+          .map((a) => a.id)
+          .toSet();
+      _notifiedAlarmIds.retainAll(activeIds);
 
       final newlyActive = fetched
           .where(
@@ -439,9 +656,10 @@ class SmartRoomController extends ChangeNotifier {
 
       if (newlyActive.isNotEmpty) {
         _bannerDismissed = false;
-        for (final alarm in newlyActive) {
-          _notifiedAlarmIds.add(alarm.id);
-          if (_settings.notificationsEnabled) {
+        if (_settings.notificationsEnabled) {
+          for (final alarm in newlyActive) {
+            if (_disposed || gen != _sessionGeneration) return;
+            _notifiedAlarmIds.add(alarm.id);
             final tempValue = alarm.temperature ?? latest.temperature ?? 30.1;
             await _alertNotifier.showHighTemperatureAlert(
               alarmId: alarm.id,
@@ -453,9 +671,21 @@ class SmartRoomController extends ChangeNotifier {
           }
         }
       }
-    } catch (_) {
-      // Preserve previously fetched alarms on transient fetch failure.
+    } on SmartRoomApiException catch (e) {
+      if (_disposed || gen != _sessionGeneration) return;
+      _alarmErrorMessage = e.message;
+    } catch (e) {
+      if (_disposed || gen != _sessionGeneration) return;
+      _alarmErrorMessage = 'Failed to fetch alarms: $e';
     }
+  }
+
+  void _syncBannerResetState() {
+    final isAlertNow = hasActiveHighTempAlert;
+    if (_wasHighTempAlert && !isAlertNow) {
+      _bannerDismissed = false;
+    }
+    _wasHighTempAlert = isAlertNow;
   }
 
   void _markOfflineOnError() {
@@ -469,6 +699,7 @@ class SmartRoomController extends ChangeNotifier {
 
   void _startPollingTimer() {
     _pollTimer?.cancel();
+    if (_disposed || _appPaused) return;
     final seconds = _settings.pollIntervalSeconds.clamp(2, 60);
     _pollTimer = Timer.periodic(
       Duration(seconds: seconds),
@@ -481,12 +712,17 @@ class SmartRoomController extends ChangeNotifier {
     _service = _createService(settings, tokens);
   }
 
-  SmartRoomService _createService(AppSettings settings, AuthTokens tokens) {
+  SmartRoomService _createService(
+    AppSettings settings,
+    AuthTokens tokens, {
+    bool persistTokens = true,
+  }) {
     final override = _serviceBuilder;
     if (override != null) {
       return override(settings, tokens);
     }
 
+    final gen = _sessionGeneration;
     switch (settings.connectionMode) {
       case ConnectionMode.coreIotCloud:
         return CoreIotApiService(
@@ -496,7 +732,13 @@ class SmartRoomController extends ChangeNotifier {
           password: settings.coreIotPassword,
           initialToken: tokens.token,
           initialRefreshToken: tokens.refreshToken,
-          onTokensUpdated: _storage.saveTokens,
+          onTokensUpdated: persistTokens
+              ? (token, refreshToken) async {
+                  if (!_disposed && gen == _sessionGeneration) {
+                    await _storage.saveTokens(token, refreshToken);
+                  }
+                }
+              : null,
         );
       case ConnectionMode.localGateway:
         return GatewayApiService(baseUrl: settings.normalizedGatewayBaseUrl);
@@ -505,9 +747,16 @@ class SmartRoomController extends ChangeNotifier {
     }
   }
 
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
+    _sessionGeneration++;
     _pollTimer?.cancel();
     _delayedRefreshTimer?.cancel();
     _service?.dispose();

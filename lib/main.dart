@@ -20,22 +20,53 @@ class SmartRoomApp extends StatefulWidget {
   State<SmartRoomApp> createState() => _SmartRoomAppState();
 }
 
-class _SmartRoomAppState extends State<SmartRoomApp> {
-  late final SmartRoomController _controller;
-  late final bool _ownsController;
+class _SmartRoomAppState extends State<SmartRoomApp>
+    with WidgetsBindingObserver {
+  late SmartRoomController _controller;
+  late bool _ownsController;
 
   @override
   void initState() {
     super.initState();
-    _ownsController = widget.controller == null;
+    WidgetsBinding.instance.addObserver(this);
+    _attachController(widget.controller);
+  }
+
+  void _attachController(SmartRoomController? injected) {
+    _ownsController = injected == null;
     _controller =
-        widget.controller ??
-        SmartRoomController(storage: DeviceSettingsStorage());
+        injected ?? SmartRoomController(storage: DeviceSettingsStorage());
     _controller.initialize();
   }
 
   @override
+  void didUpdateWidget(covariant SmartRoomApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != oldWidget.controller) {
+      if (_ownsController) {
+        _controller.dispose();
+      }
+      _attachController(widget.controller);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+      case AppLifecycleState.hidden:
+        _controller.setAppPaused(true);
+      case AppLifecycleState.resumed:
+        _controller.setAppPaused(false);
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_ownsController) {
       _controller.dispose();
     }
