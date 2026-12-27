@@ -38,7 +38,11 @@ class FanPwmPolicy {
   }
 
   /// Computes the initial AUTO speed step (0..4) without prior hysteresis state.
+  /// Returns step 0 (safe OFF) for non-finite temperatures.
   static int initialAutoStep(double temperature) {
+    if (!temperature.isFinite) {
+      return 0;
+    }
     for (var i = 0; i < autoBoundariesC.length; i++) {
       if (temperature < autoBoundariesC[i]) {
         return i;
@@ -53,6 +57,9 @@ class FanPwmPolicy {
     required double temperature,
   }) {
     var step = currentStep.clamp(0, autoSpeedSteps.length - 1);
+    if (!temperature.isFinite) {
+      return step;
+    }
     while (step < autoBoundariesC.length &&
         temperature >= autoBoundariesC[step] + autoHysteresisC) {
       step++;

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -15,6 +16,16 @@ abstract class AlertNotifier {
   Future<void> cancelAll();
 }
 
+/// Deterministic 31-bit FNV-1a hash stable across isolates and app restarts.
+int stableNotificationId(String key) {
+  var hash = 0x811c9dc5;
+  for (var i = 0; i < key.length; i++) {
+    hash ^= key.codeUnitAt(i);
+    hash = (hash * 0x01000193) & 0xffffffff;
+  }
+  return hash & 0x7fffffff;
+}
+
 /// OS local notification implementation using `flutter_local_notifications`.
 class LocalAlertNotifier implements AlertNotifier {
   LocalAlertNotifier({FlutterLocalNotificationsPlugin? plugin})
@@ -27,35 +38,48 @@ class LocalAlertNotifier implements AlertNotifier {
 
   final FlutterLocalNotificationsPlugin _plugin;
   bool _initialized = false;
+  bool _permissionRequested = false;
 
   @override
   Future<void> initialize() async {
-    if (_initialized) return;
-    try {
-      const androidSettings = AndroidInitializationSettings(
-        '@mipmap/ic_launcher',
-      );
-      const darwinSettings = DarwinInitializationSettings(
-        requestAlertPermission: true,
-        requestBadgePermission: true,
-        requestSoundPermission: true,
-      );
-      const initSettings = InitializationSettings(
-        android: androidSettings,
-        iOS: darwinSettings,
-      );
+    if (!_initialized) {
+      try {
+        const androidSettings = AndroidInitializationSettings(
+          '@mipmap/ic_launcher',
+        );
+        const darwinSettings = DarwinInitializationSettings(
+          requestAlertPermission: true,
+          requestBadgePermission: true,
+          requestSoundPermission: true,
+        );
+        const initSettings = InitializationSettings(
+          android: androidSettings,
+          iOS: darwinSettings,
+        );
 
-      await _plugin.initialize(settings: initSettings);
-      final androidPlugin = _plugin
-          .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin
-          >();
-      await androidPlugin?.requestNotificationsPermission();
-      _initialized = true;
-    } on MissingPluginException {
-      // Safe fallback when running in environments without platform channels.
-    } catch (_) {
-      // Avoid crashing app startup if notification permissions are declined.
+        await _plugin.initialize(settings: initSettings);
+        _initialized = true;
+      } on MissingPluginException {
+        return;
+      } catch (e) {
+        debugPrint('LocalAlertNotifier init failed: $e');
+        return;
+      }
+    }
+
+    if (!_permissionRequested) {
+      _permissionRequested = true;
+      try {
+        final androidPlugin = _plugin
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >();
+        await androidPlugin?.requestNotificationsPermission();
+      } on MissingPluginException {
+        // Ignore in headless/test environments.
+      } catch (e) {
+        debugPrint('Notification permission request failed: $e');
+      }
     }
   }
 
@@ -69,6 +93,8 @@ class LocalAlertNotifier implements AlertNotifier {
     if (!_initialized) {
       await initialize();
     }
+    if (!_initialized) return;
+
     try {
       const androidDetails = AndroidNotificationDetails(
         _channelId,
@@ -88,7 +114,7 @@ class LocalAlertNotifier implements AlertNotifier {
       );
 
       await _plugin.show(
-        id: alarmId.hashCode & 0x7fffffff,
+        id: stableNotificationId(alarmId),
         title: title,
         body: body,
         notificationDetails: details,
@@ -96,8 +122,8 @@ class LocalAlertNotifier implements AlertNotifier {
       );
     } on MissingPluginException {
       // Ignore in test/headless environments.
-    } catch (_) {
-      // Best-effort local notification; UI banner & badge remain active.
+    } catch (e) {
+      debugPrint('Failed to display local notification: $e');
     }
   }
 
@@ -107,8 +133,8 @@ class LocalAlertNotifier implements AlertNotifier {
       await _plugin.cancelAll();
     } on MissingPluginException {
       // Ignore in test/headless environments.
-    } catch (_) {
-      // Best-effort cleanup.
+    } catch (e) {
+      debugPrint('Failed to cancel local notifications: $e');
     }
   }
 }

@@ -49,25 +49,71 @@ class AppSettings {
   final bool notificationsEnabled;
   final AppThemePreference themePreference;
 
-  String get normalizedCoreIotBaseUrl => _stripTrailingSlash(
-    coreIotBaseUrl.trim().isEmpty
-        ? defaultCoreIotBaseUrl
-        : coreIotBaseUrl.trim(),
-  );
+  /// Validates an HTTP/HTTPS base URL without query params or fragments.
+  /// Returns an error message when invalid, or `null` when valid.
+  static String? validateHttpUrl(String raw, {bool requireHttps = false}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return 'URL is required.';
+    }
+    if (RegExp(r'\s').hasMatch(trimmed)) {
+      return 'URL cannot contain spaces.';
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return 'Enter a valid URL starting with ${requireHttps ? 'https://' : 'http:// or https://'}.';
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (requireHttps) {
+      final isLocal =
+          uri.host == 'localhost' ||
+          uri.host == '127.0.0.1' ||
+          uri.host == '10.0.2.2';
+      if (scheme != 'https' && !(scheme == 'http' && isLocal)) {
+        return 'Use https:// for CoreIOT Cloud URLs.';
+      }
+    } else if (scheme != 'http' && scheme != 'https') {
+      return 'URL must start with http:// or https://.';
+    }
+    if (uri.hasQuery || uri.hasFragment) {
+      return 'Base URL must not include query parameters or fragments.';
+    }
+    if (uri.hasPort && (uri.port <= 0 || uri.port > 65535)) {
+      return 'Port must be between 1 and 65535.';
+    }
+    return null;
+  }
 
-  String get normalizedGatewayBaseUrl => _stripTrailingSlash(
-    gatewayBaseUrl.trim().isEmpty
-        ? defaultGatewayBaseUrl
-        : gatewayBaseUrl.trim(),
-  );
+  /// Validates a CoreIOT Device ID UUID/path token.
+  static String? validateDeviceId(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return 'Device ID is required.';
+    }
+    if (RegExp(r'[\s/?#%]').hasMatch(trimmed)) {
+      return 'Device ID contains invalid characters.';
+    }
+    return null;
+  }
+
+  String get normalizedCoreIotBaseUrl {
+    final stripped = _stripTrailingSlash(coreIotBaseUrl.trim());
+    return stripped.isEmpty ? defaultCoreIotBaseUrl : stripped;
+  }
+
+  String get normalizedGatewayBaseUrl {
+    final stripped = _stripTrailingSlash(gatewayBaseUrl.trim());
+    return stripped.isEmpty ? defaultGatewayBaseUrl : stripped;
+  }
 
   bool get isCoreIotConfigured =>
-      normalizedCoreIotBaseUrl.isNotEmpty &&
-      coreIotDeviceId.trim().isNotEmpty &&
+      validateHttpUrl(normalizedCoreIotBaseUrl, requireHttps: true) == null &&
+      validateDeviceId(coreIotDeviceId) == null &&
       coreIotUsername.trim().isNotEmpty &&
       coreIotPassword.isNotEmpty;
 
-  bool get isGatewayConfigured => normalizedGatewayBaseUrl.isNotEmpty;
+  bool get isGatewayConfigured =>
+      validateHttpUrl(normalizedGatewayBaseUrl) == null;
 
   AppSettings copyWith({
     ConnectionMode? connectionMode,

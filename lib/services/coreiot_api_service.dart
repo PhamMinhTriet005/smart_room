@@ -12,6 +12,8 @@ typedef TokenUpdateCallback = Future<void> Function(
   String? refreshToken,
 );
 
+const int _maxEpochMs = 8640000000000000;
+
 /// REST client for CoreIOT Cloud (ThingsBoard-compatible APIs).
 class CoreIotApiService implements SmartRoomService {
   CoreIotApiService({
@@ -34,7 +36,8 @@ class CoreIotApiService implements SmartRoomService {
 
   static const String _latestKeys =
       'temperature,humidity,pred_temperature_5m,pred_humidity_5m,'
-      'fan,fan_speed,mode,firmware_version,ota_state,fw_state,current_fw_version';
+      'fan,fan_speed,mode,firmware_title,firmware_version,ota_state,'
+      'ota_error,current_fw_title,current_fw_version,fw_state,fw_error';
   static const String _historyKeys =
       'temperature,humidity,pred_temperature_5m,pred_humidity_5m';
 
@@ -49,6 +52,7 @@ class CoreIotApiService implements SmartRoomService {
 
   String? _token;
   String? _refreshToken;
+  Future<void>? _authInFlight;
 
   static String _normalizeBaseUrl(String raw) {
     var trimmed = raw.trim();
@@ -58,21 +62,39 @@ class CoreIotApiService implements SmartRoomService {
     return trimmed;
   }
 
+  String _encodedDeviceId() => Uri.encodeComponent(_deviceId);
+
   Uri _uri(String path, [Map<String, String>? queryParameters]) {
-    final parsed = Uri.parse('$_baseUrl$path');
-    if (queryParameters == null || queryParameters.isEmpty) {
-      return parsed;
+    final validationError = AppSettings.validateHttpUrl(
+      _baseUrl,
+      requireHttps: true,
+    );
+    if (validationError != null) {
+      throw SmartRoomApiException('Invalid CoreIOT URL: $validationError');
     }
-    return parsed.replace(queryParameters: queryParameters);
+    try {
+      final parsed = Uri.parse('$_baseUrl$path');
+      if (queryParameters == null || queryParameters.isEmpty) {
+        return parsed;
+      }
+      return parsed.replace(queryParameters: queryParameters);
+    } catch (e) {
+      throw SmartRoomApiException('Invalid CoreIOT endpoint URL: $e');
+    }
   }
 
   void _requireConfigured() {
-    if (_baseUrl.isEmpty ||
-        _deviceId.isEmpty ||
-        _username.isEmpty ||
-        _password.isEmpty) {
+    final urlError = AppSettings.validateHttpUrl(_baseUrl, requireHttps: true);
+    if (urlError != null) {
+      throw SmartRoomApiException('Invalid CoreIOT URL: $urlError');
+    }
+    final deviceError = AppSettings.validateDeviceId(_deviceId);
+    if (deviceError != null) {
+      throw SmartRoomApiException(deviceError);
+    }
+    if (_username.isEmpty || _password.isEmpty) {
       throw const SmartRoomApiException(
-        'Configure CoreIOT URL, Device ID, Username, and Password in Settings.',
+        'Configure CoreIOT Username and Password in Settings.',
       );
     }
   }
@@ -82,10 +104,10 @@ class CoreIotApiService implements SmartRoomService {
     _requireConfigured();
     final response = await _authorizedRequest(
       'GET',
-      _uri('/api/plugins/telemetry/DEVICE/$_deviceId/values/timeseries', {
-        'keys': _latestKeys,
-        'useStrictDataTypes': 'true',
-      }),
+      _uri(
+        '/api/plugins/telemetry/DEVICE/${_encodedDeviceId()}/values/timeseries',
+        {'keys': _latestKeys, 'useStrictDataTypes': 'true'},
+      ),
     );
     final telemetryJson = _decodeJsonMap(
       response,
@@ -106,21 +128,26 @@ class CoreIotApiService implements SmartRoomService {
 
     final response = await _authorizedRequest(
       'GET',
-      _uri('/api/plugins/telemetry/DEVICE/$_deviceId/values/timeseries', {
-        'keys': _historyKeys,
-        'startTs': '$startMs',
-        'endTs': '$endMs',
-        'limit': '200',
-        'agg': 'NONE',
-        'useStrictDataTypes': 'true',
-      }),
+      _uri(
+        '/api/plugins/telemetry/DEVICE/${_encodedDeviceId()}/values/timeseries',
+        {
+          'keys': _historyKeys,
+          'startTs': '$startMs',
+          'endTs': '$endMs',
+          'limit': '800',
+          'agg': 'NONE',
+          'orderBy': 'ASC',
+          'useStrictDataTypes': 'true',
+        },
+      ),
     );
     final jsonMap = _decodeJsonMap(
       response,
       errorPrefix: 'Failed to load CoreIOT chart history',
     );
 
-    final byTs = SplayTreeMap<int, _PointAccumulator>();
+    // Align keys written within the same second so minor publish jitter merges.
+    final bySecondTs = SplayTreeMap<int, _PointAccumulator>();
     void collect(String key, void Function(_PointAccumulator, double) assign) {
       final rawList = jsonMap[key];
       if (rawList is! List) return;
@@ -128,8 +155,14 @@ class CoreIotApiService implements SmartRoomService {
         if (item is! Map<String, dynamic>) continue;
         final ts = _parseInt(item['ts']);
         final value = _parseDouble(item['value']);
-        if (ts == null || value == null) continue;
-        final acc = byTs.putIfAbsent(ts, () => _PointAccumulator(ts));
+        if (ts == null || ts <= 0 || ts > _maxEpochMs || value == null) {
+          continue;
+        }
+        final bucketTs = (ts ~/ 1000) * 1000;
+        final acc = bySecondTs.putIfAbsent(
+          bucketTs,
+          () => _PointAccumulator(bucketTs),
+        );
         assign(acc, value);
       }
     }
@@ -139,7 +172,7 @@ class CoreIotApiService implements SmartRoomService {
     collect('pred_temperature_5m', (acc, v) => acc.predTemp = v);
     collect('pred_humidity_5m', (acc, v) => acc.predHum = v);
 
-    return byTs.values
+    return bySecondTs.values
         .map((acc) => acc.toPoint())
         .where((p) => p.hasAnyMetric)
         .toList(growable: false);
@@ -150,7 +183,7 @@ class CoreIotApiService implements SmartRoomService {
     _requireConfigured();
     final response = await _authorizedRequest(
       'GET',
-      _uri('/api/alarm/DEVICE/$_deviceId', const {
+      _uri('/api/alarm/DEVICE/${_encodedDeviceId()}', const {
         'pageSize': '30',
         'page': '0',
         'sortProperty': 'createdTime',
@@ -174,9 +207,13 @@ class CoreIotApiService implements SmartRoomService {
   @override
   Future<void> acknowledgeAlarm(String alarmId) async {
     _requireConfigured();
+    final trimmed = alarmId.trim();
+    if (trimmed.isEmpty) {
+      throw const SmartRoomApiException('Invalid alarm ID.');
+    }
     final response = await _authorizedRequest(
       'POST',
-      _uri('/api/alarm/$alarmId/ack'),
+      _uri('/api/alarm/${Uri.encodeComponent(trimmed)}/ack'),
     );
     if (response.statusCode == 403) {
       throw const SmartRoomApiException(
@@ -187,6 +224,31 @@ class CoreIotApiService implements SmartRoomService {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw SmartRoomApiException(
         _extractErrorMessage(response, 'Failed to acknowledge alarm'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  @override
+  Future<void> clearAlarm(String alarmId) async {
+    _requireConfigured();
+    final trimmed = alarmId.trim();
+    if (trimmed.isEmpty) {
+      throw const SmartRoomApiException('Invalid alarm ID.');
+    }
+    final response = await _authorizedRequest(
+      'POST',
+      _uri('/api/alarm/${Uri.encodeComponent(trimmed)}/clear'),
+    );
+    if (response.statusCode == 403) {
+      throw const SmartRoomApiException(
+        'Your CoreIOT account does not have permission to clear alarms.',
+        statusCode: 403,
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw SmartRoomApiException(
+        _extractErrorMessage(response, 'Failed to clear alarm'),
         statusCode: response.statusCode,
       );
     }
@@ -215,7 +277,7 @@ class CoreIotApiService implements SmartRoomService {
     final sw = Stopwatch()..start();
     try {
       _requireConfigured();
-      await _login();
+      await _runSingleFlightAuth(() => _login());
       final snapshot = await fetchLatest();
       sw.stop();
       final status = snapshot.deviceOnline ? 'Device ONLINE' : 'Device OFFLINE';
@@ -253,7 +315,7 @@ class CoreIotApiService implements SmartRoomService {
     _requireConfigured();
     final response = await _authorizedRequest(
       'POST',
-      _uri('/api/plugins/rpc/oneway/$_deviceId'),
+      _uri('/api/plugins/rpc/oneway/${_encodedDeviceId()}'),
       body: <String, dynamic>{'method': method, 'params': params},
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -269,7 +331,7 @@ class CoreIotApiService implements SmartRoomService {
       final response = await _authorizedRequest(
         'GET',
         _uri(
-          '/api/plugins/telemetry/DEVICE/$_deviceId/values/attributes/SERVER_SCOPE',
+          '/api/plugins/telemetry/DEVICE/${_encodedDeviceId()}/values/attributes/SERVER_SCOPE',
           const {'keys': 'active,lastActivityTime'},
         ),
       );
@@ -278,12 +340,33 @@ class CoreIotApiService implements SmartRoomService {
       }
       final decoded = jsonDecode(response.body);
       if (decoded is! List) return null;
+
+      int? lastActivityMs;
       for (final item in decoded) {
-        if (item is Map<String, dynamic> && item['key'] == 'active') {
-          final val = item['value'];
+        if (item is! Map<String, dynamic>) continue;
+        final key = item['key'];
+        final val = item['value'];
+        if (key == 'active') {
           if (val is bool) return val;
-          if (val is String) return val.toLowerCase() == 'true';
+          if (val is num) return val != 0;
+          if (val is String) {
+            final lower = val.trim().toLowerCase();
+            if (lower == 'true' || lower == '1') return true;
+            if (lower == 'false' || lower == '0') return false;
+          }
+        } else if (key == 'lastActivityTime') {
+          lastActivityMs = _parseInt(val);
         }
+      }
+
+      if (lastActivityMs != null &&
+          lastActivityMs > 0 &&
+          lastActivityMs <= _maxEpochMs) {
+        final lastActivity = DateTime.fromMillisecondsSinceEpoch(
+          lastActivityMs,
+        );
+        return DateTime.now().difference(lastActivity).abs() <=
+            const Duration(seconds: 60);
       }
     } catch (_) {
       // Ignore permission or missing attribute errors; telemetry recency is used as fallback.
@@ -297,17 +380,33 @@ class CoreIotApiService implements SmartRoomService {
     Map<String, dynamic>? body,
   }) async {
     if (_token == null || _token!.isEmpty) {
-      await _login();
+      await _runSingleFlightAuth(() => _login());
     }
 
     var response = await _sendRaw(method, uri, body: body);
     if (response.statusCode == 401) {
-      final refreshed = await _tryRefreshOrRelogin();
-      if (refreshed) {
-        response = await _sendRaw(method, uri, body: body);
-      }
+      await _runSingleFlightAuth(() => _tryRefreshOrRelogin());
+      response = await _sendRaw(method, uri, body: body);
     }
     return response;
+  }
+
+  Future<void> _runSingleFlightAuth(Future<void> Function() action) async {
+    final existing = _authInFlight;
+    if (existing != null) {
+      return existing;
+    }
+    final completer = Completer<void>();
+    _authInFlight = completer.future;
+    try {
+      await action();
+      completer.complete();
+    } catch (e, st) {
+      completer.completeError(e, st);
+      rethrow;
+    } finally {
+      _authInFlight = null;
+    }
   }
 
   Future<http.Response> _sendRaw(
@@ -345,7 +444,7 @@ class CoreIotApiService implements SmartRoomService {
     }
   }
 
-  Future<bool> _tryRefreshOrRelogin() async {
+  Future<void> _tryRefreshOrRelogin() async {
     if (_refreshToken != null && _refreshToken!.isNotEmpty) {
       try {
         final response = await _client
@@ -372,7 +471,7 @@ class CoreIotApiService implements SmartRoomService {
               _refreshToken = newRefresh;
             }
             await _onTokensUpdated?.call(_token, _refreshToken);
-            return true;
+            return;
           }
         }
       } catch (_) {
@@ -380,8 +479,15 @@ class CoreIotApiService implements SmartRoomService {
       }
     }
 
-    await _login();
-    return true;
+    try {
+      await _login();
+    } catch (_) {
+      // Clear stale tokens so subsequent requests don't repeat doomed 401s.
+      _token = null;
+      _refreshToken = null;
+      await _onTokensUpdated?.call(null, null);
+      rethrow;
+    }
   }
 
   Future<void> _login() async {
@@ -410,6 +516,10 @@ class CoreIotApiService implements SmartRoomService {
       await _onTokensUpdated?.call(_token, _refreshToken);
     } on TimeoutException {
       throw SmartRoomApiException('CoreIOT login timed out at $_baseUrl.');
+    } on SmartRoomApiException {
+      rethrow;
+    } catch (e) {
+      throw SmartRoomApiException('CoreIOT login network error: $e');
     }
   }
 
@@ -469,14 +579,29 @@ class _PointAccumulator {
 }
 
 double? _parseDouble(dynamic value) {
-  if (value is num) return value.toDouble();
-  if (value is String) return double.tryParse(value.trim());
-  return null;
+  double? parsed;
+  if (value is num) {
+    parsed = value.toDouble();
+  } else if (value is String) {
+    parsed = double.tryParse(value.trim());
+  }
+  if (parsed == null || !parsed.isFinite) return null;
+  return parsed;
 }
 
 int? _parseInt(dynamic value) {
   if (value is int) return value;
-  if (value is num) return value.round();
-  if (value is String) return int.tryParse(value.trim());
+  if (value is num) {
+    if (!value.isFinite) return null;
+    return value.round();
+  }
+  if (value is String) {
+    final trimmed = value.trim();
+    final direct = int.tryParse(trimmed);
+    if (direct != null) return direct;
+    final parsed = double.tryParse(trimmed);
+    if (parsed == null || !parsed.isFinite) return null;
+    return parsed.round();
+  }
   return null;
 }

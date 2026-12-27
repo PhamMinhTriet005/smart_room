@@ -46,6 +46,8 @@ abstract class SmartRoomService {
 
   Future<void> acknowledgeAlarm(String alarmId);
 
+  Future<void> clearAlarm(String alarmId);
+
   Future<TelemetrySnapshot?> setMode(FanMode mode);
 
   Future<TelemetrySnapshot?> setFan(bool on);

@@ -1,3 +1,5 @@
+const int _maxEpochMs = 8640000000000000;
+
 /// Severity levels aligned with CoreIOT / ThingsBoard alarms.
 enum AlarmSeverity {
   critical(label: 'CRITICAL'),
@@ -56,6 +58,7 @@ class AlarmItem {
     required this.severity,
     required this.status,
     required this.createdAt,
+    this.lastTriggeredAt,
     this.clearedAt,
     this.acknowledgedAt,
     this.temperature,
@@ -68,6 +71,7 @@ class AlarmItem {
   final AlarmSeverity severity;
   final AlarmStatus status;
   final DateTime createdAt;
+  final DateTime? lastTriggeredAt;
   final DateTime? clearedAt;
   final DateTime? acknowledgedAt;
   final double? temperature;
@@ -76,9 +80,11 @@ class AlarmItem {
 
   bool get isActiveUnacknowledged => status == AlarmStatus.active;
   bool get isCleared => status == AlarmStatus.cleared;
+  bool get isHighTemperature => type.toLowerCase().contains('temp');
 
   AlarmItem copyWith({
     AlarmStatus? status,
+    DateTime? lastTriggeredAt,
     DateTime? clearedAt,
     DateTime? acknowledgedAt,
     double? temperature,
@@ -90,6 +96,7 @@ class AlarmItem {
       severity: severity,
       status: status ?? this.status,
       createdAt: createdAt,
+      lastTriggeredAt: lastTriggeredAt ?? this.lastTriggeredAt,
       clearedAt: clearedAt ?? this.clearedAt,
       acknowledgedAt: acknowledgedAt ?? this.acknowledgedAt,
       temperature: temperature ?? this.temperature,
@@ -103,12 +110,13 @@ class AlarmItem {
     final idField = json['id'];
     String id = '';
     if (idField is Map<String, dynamic>) {
-      id = (idField['id'] ?? '').toString();
+      id = (idField['id'] ?? '').toString().trim();
     } else if (idField != null) {
-      id = idField.toString();
+      id = idField.toString().trim();
     }
 
     final createdMs = _parseTimestampMs(json['createdTime']);
+    final endMs = _parseTimestampMs(json['endTs']);
     final ackMs = _parseTimestampMs(json['ackTs']);
     final clearMs = _parseTimestampMs(json['clearTs']);
 
@@ -117,10 +125,13 @@ class AlarmItem {
     String? detailsText;
     if (detailsMap is Map<String, dynamic>) {
       final rawTemp = detailsMap['temperature'];
-      if (rawTemp is num) {
+      if (rawTemp is num && rawTemp.isFinite) {
         temp = rawTemp.toDouble();
       } else if (rawTemp is String) {
-        temp = double.tryParse(rawTemp);
+        final parsed = double.tryParse(rawTemp.trim());
+        if (parsed != null && parsed.isFinite) {
+          temp = parsed;
+        }
       }
       final rawMsg = detailsMap['message'] ?? detailsMap['detail'];
       if (rawMsg != null && rawMsg.toString().trim().isNotEmpty) {
@@ -128,10 +139,10 @@ class AlarmItem {
       }
     }
 
-    final rawStatus = json['status']?.toString();
+    final rawStatus = json['status']?.toString().trim() ?? '';
     final ackFlag = json['acknowledged'] == true;
     final clearedFlag = json['cleared'] == true;
-    final status = rawStatus != null && rawStatus.isNotEmpty
+    final status = rawStatus.isNotEmpty
         ? AlarmStatus.fromCoreIotStatus(rawStatus)
         : clearedFlag
         ? AlarmStatus.cleared
@@ -139,18 +150,24 @@ class AlarmItem {
         ? AlarmStatus.acknowledged
         : AlarmStatus.active;
 
+    final createdAt = createdMs != null
+        ? DateTime.fromMillisecondsSinceEpoch(createdMs)
+        : DateTime.now();
+    final lastTriggeredAt = endMs != null
+        ? DateTime.fromMillisecondsSinceEpoch(endMs)
+        : createdAt;
+
     return AlarmItem(
       id: id.isEmpty ? 'alarm-${createdMs ?? 0}' : id,
       type: (json['type'] ?? 'High Temperature').toString(),
       severity: AlarmSeverity.fromApi(json['severity']?.toString()),
       status: status,
-      createdAt: createdMs != null
-          ? DateTime.fromMillisecondsSinceEpoch(createdMs)
-          : DateTime.now(),
-      clearedAt: clearMs != null && clearMs > 0
+      createdAt: createdAt,
+      lastTriggeredAt: lastTriggeredAt,
+      clearedAt: clearMs != null
           ? DateTime.fromMillisecondsSinceEpoch(clearMs)
           : null,
-      acknowledgedAt: ackMs != null && ackMs > 0
+      acknowledgedAt: ackMs != null
           ? DateTime.fromMillisecondsSinceEpoch(ackMs)
           : null,
       temperature: temp,
@@ -161,8 +178,15 @@ class AlarmItem {
 }
 
 int? _parseTimestampMs(dynamic value) {
-  if (value is int) return value;
-  if (value is num) return value.round();
-  if (value is String) return int.tryParse(value);
-  return null;
+  int? ms;
+  if (value is int) {
+    ms = value;
+  } else if (value is num) {
+    if (!value.isFinite) return null;
+    ms = value.round();
+  } else if (value is String) {
+    ms = int.tryParse(value.trim());
+  }
+  if (ms == null || ms <= 0 || ms > _maxEpochMs) return null;
+  return ms;
 }

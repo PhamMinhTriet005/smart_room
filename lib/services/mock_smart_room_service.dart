@@ -11,6 +11,8 @@ class MockSmartRoomService implements SmartRoomService {
     _seedHistory();
   }
 
+  static const int _maxHistoryPoints = 720;
+
   final DateTime Function() _clock;
   final LocalAlarmTracker _alarmTracker = LocalAlarmTracker();
   final List<TelemetryPoint> _history = <TelemetryPoint>[];
@@ -55,12 +57,24 @@ class MockSmartRoomService implements SmartRoomService {
     _fanOn = _fanSpeed > 0;
   }
 
+  void _appendHistoryPoint(TelemetryPoint point) {
+    if (_history.isNotEmpty &&
+        _history.last.timestamp.millisecondsSinceEpoch ==
+            point.timestamp.millisecondsSinceEpoch) {
+      _history[_history.length - 1] = _history.last.mergeWith(point);
+      return;
+    }
+    _history.add(point);
+    if (_history.length > _maxHistoryPoints) {
+      _history.removeRange(0, _history.length - _maxHistoryPoints);
+    }
+  }
+
   @override
   Future<TelemetrySnapshot> fetchLatest() async {
     _tick++;
     final now = _clock();
 
-    // Gentle thermal model: ambient drift minus cooling proportional to fan PWM.
     final ambientTarget = _spikeActive ? 32.8 : 28.6;
     final ambientWave = math.sin(_tick * 0.35) * 0.22;
     final cooling =
@@ -94,10 +108,7 @@ class MockSmartRoomService implements SmartRoomService {
     final snapshot = _buildSnapshot(now);
     final point = snapshot.toTelemetryPoint();
     if (point != null) {
-      _history.add(point);
-      if (_history.length > 720) {
-        _history.removeAt(0);
-      }
+      _appendHistoryPoint(point);
     }
     return snapshot;
   }
@@ -118,6 +129,11 @@ class MockSmartRoomService implements SmartRoomService {
   @override
   Future<void> acknowledgeAlarm(String alarmId) async {
     _alarmTracker.acknowledge(alarmId, at: _clock());
+  }
+
+  @override
+  Future<void> clearAlarm(String alarmId) async {
+    _alarmTracker.clear(alarmId, at: _clock());
   }
 
   @override
@@ -174,7 +190,7 @@ class MockSmartRoomService implements SmartRoomService {
     final snapshot = _buildSnapshot(now);
     final point = snapshot.toTelemetryPoint();
     if (point != null) {
-      _history.add(point);
+      _appendHistoryPoint(point);
     }
     return snapshot;
   }
@@ -194,7 +210,7 @@ class MockSmartRoomService implements SmartRoomService {
     final snapshot = _buildSnapshot(now);
     final point = snapshot.toTelemetryPoint();
     if (point != null) {
-      _history.add(point);
+      _appendHistoryPoint(point);
     }
     return snapshot;
   }
@@ -248,6 +264,7 @@ class MockSmartRoomService implements SmartRoomService {
       firmwareVersion: 'T14-OTA-PWM-v4 (Mock)',
       otaState: 'IDLE',
       lastUpdatedAt: now,
+      sensorTimestamp: now,
     );
   }
 }

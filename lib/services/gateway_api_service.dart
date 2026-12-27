@@ -17,6 +17,8 @@ class GatewayApiService implements SmartRoomService {
        _client = client ?? http.Client(),
        _ownsClient = client == null;
 
+  static const int _maxHistoryPoints = 720;
+
   final String _baseUrl;
   final http.Client _client;
   final bool _ownsClient;
@@ -33,7 +35,13 @@ class GatewayApiService implements SmartRoomService {
     return trimmed;
   }
 
-  Uri _uri(String path) => Uri.parse('$_baseUrl$path');
+  Uri _uri(String path) {
+    final validationError = AppSettings.validateHttpUrl(_baseUrl);
+    if (validationError != null) {
+      throw SmartRoomApiException('Invalid Gateway URL: $validationError');
+    }
+    return Uri.parse('$_baseUrl$path');
+  }
 
   @override
   Future<TelemetrySnapshot> fetchLatest() async {
@@ -46,7 +54,13 @@ class GatewayApiService implements SmartRoomService {
 
   @override
   Future<List<TelemetryPoint>> fetchHistory(ChartTimeWindow window) async {
-    final cutoff = DateTime.now().subtract(window.duration);
+    if (_historyBuffer.isEmpty) {
+      return const <TelemetryPoint>[];
+    }
+    final now = DateTime.now();
+    final latest = _historyBuffer.last.timestamp;
+    final reference = latest.isBefore(now) ? latest : now;
+    final cutoff = reference.subtract(window.duration);
     return _historyBuffer
         .where((p) => !p.timestamp.isBefore(cutoff))
         .toList(growable: false);
@@ -63,6 +77,11 @@ class GatewayApiService implements SmartRoomService {
   }
 
   @override
+  Future<void> clearAlarm(String alarmId) async {
+    _alarmTracker.clear(alarmId);
+  }
+
+  @override
   Future<TelemetrySnapshot?> setMode(FanMode mode) async {
     final device = await _postJson('/api/mode', <String, dynamic>{
       'mode': mode.apiValue,
@@ -70,6 +89,7 @@ class GatewayApiService implements SmartRoomService {
     final updated = TelemetrySnapshot.fromDeviceJson(
       device,
       previous: _lastSnapshot,
+      markOnline: true,
     );
     _lastSnapshot = updated;
     return updated;
@@ -81,6 +101,7 @@ class GatewayApiService implements SmartRoomService {
     final updated = TelemetrySnapshot.fromDeviceJson(
       device,
       previous: _lastSnapshot,
+      markOnline: true,
     );
     _lastSnapshot = updated;
     return updated;
@@ -94,6 +115,7 @@ class GatewayApiService implements SmartRoomService {
     final updated = TelemetrySnapshot.fromDeviceJson(
       device,
       previous: _lastSnapshot,
+      markOnline: true,
     );
     _lastSnapshot = updated;
     return updated;
@@ -140,23 +162,32 @@ class GatewayApiService implements SmartRoomService {
   }
 
   void _recordPointAndAlarm(TelemetrySnapshot snapshot) {
+    if (!snapshot.deviceOnline || !snapshot.sensorOk) {
+      return;
+    }
+
     final point = snapshot.toTelemetryPoint();
     if (point != null) {
       final last = _historyBuffer.isEmpty ? null : _historyBuffer.last;
-      if (last == null ||
-          point.timestamp.difference(last.timestamp).inSeconds >= 1) {
+      if (last != null &&
+          last.timestamp.millisecondsSinceEpoch ==
+              point.timestamp.millisecondsSinceEpoch) {
+        _historyBuffer[_historyBuffer.length - 1] = last.mergeWith(point);
+      } else {
         _historyBuffer.add(point);
-        if (_historyBuffer.length > 720) {
-          _historyBuffer.removeAt(0);
+        if (_historyBuffer.length > _maxHistoryPoints) {
+          _historyBuffer.removeRange(
+            0,
+            _historyBuffer.length - _maxHistoryPoints,
+          );
         }
       }
     }
-    if (snapshot.deviceOnline && snapshot.sensorOk) {
-      _alarmTracker.evaluateTemperature(
-        snapshot.temperature,
-        at: snapshot.lastUpdatedAt,
-      );
-    }
+
+    _alarmTracker.evaluateTemperature(
+      snapshot.temperature,
+      at: snapshot.sensorTimestamp ?? snapshot.lastUpdatedAt,
+    );
   }
 
   Future<Map<String, dynamic>> _getJson(String path) async {
@@ -211,9 +242,25 @@ class GatewayApiService implements SmartRoomService {
     }
 
     if (status < 200 || status >= 300) {
-      String detail = 'Gateway returned HTTP $status';
+      var detail = 'Gateway returned HTTP $status';
       if (decoded is Map<String, dynamic> && decoded['detail'] != null) {
-        detail = decoded['detail'].toString();
+        final rawDetail = decoded['detail'];
+        if (rawDetail is List) {
+          final messages = rawDetail
+              .map((entry) {
+                if (entry is Map<String, dynamic> && entry['msg'] != null) {
+                  return entry['msg'].toString();
+                }
+                return entry.toString();
+              })
+              .where((m) => m.trim().isNotEmpty)
+              .toList(growable: false);
+          if (messages.isNotEmpty) {
+            detail = messages.join('; ');
+          }
+        } else {
+          detail = rawDetail.toString();
+        }
       } else if (bodyText.trim().isNotEmpty) {
         detail = bodyText.trim();
       }

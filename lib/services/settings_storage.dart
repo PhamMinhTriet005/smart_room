@@ -2,6 +2,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import 'smart_room_service.dart';
 
 /// Cached CoreIOT JWT pair stored securely on device.
 class AuthTokens {
@@ -63,21 +64,15 @@ class DeviceSettingsStorage implements SettingsStorage {
       prefs.getString(_kThemePreference),
     );
 
-    var username = '';
-    var password = '';
-    try {
-      username = await _secureStorage.read(key: _kSecureUsername) ?? '';
-      password = await _secureStorage.read(key: _kSecurePassword) ?? '';
-    } catch (_) {
-      // Fallback to empty credentials if secure keystore is unavailable.
-    }
+    final username = await _safeRead(_kSecureUsername);
+    final password = await _safeRead(_kSecurePassword);
 
     return AppSettings(
       connectionMode: mode,
       coreIotBaseUrl: coreIotUrl,
       coreIotDeviceId: coreIotDeviceId,
-      coreIotUsername: username,
-      coreIotPassword: password,
+      coreIotUsername: username ?? '',
+      coreIotPassword: password ?? '',
       gatewayBaseUrl: gatewayUrl,
       pollIntervalSeconds: pollSeconds.clamp(2, 60),
       notificationsEnabled: notificationsEnabled,
@@ -102,33 +97,32 @@ class DeviceSettingsStorage implements SettingsStorage {
       settings.themePreference.storageKey,
     );
 
-    try {
-      await _writeOrDelete(_kSecureUsername, settings.coreIotUsername.trim());
-      await _writeOrDelete(_kSecurePassword, settings.coreIotPassword);
-    } catch (_) {
-      // Ignore keystore write errors on unsupported platforms.
+    final usernameOk = await _writeOrDeleteIsolated(
+      _kSecureUsername,
+      settings.coreIotUsername.trim(),
+    );
+    final passwordOk = await _writeOrDeleteIsolated(
+      _kSecurePassword,
+      settings.coreIotPassword,
+    );
+    if (!usernameOk || !passwordOk) {
+      throw const SmartRoomApiException(
+        'Settings saved, but secure credential storage failed on this device.',
+      );
     }
   }
 
   @override
   Future<AuthTokens> loadTokens() async {
-    try {
-      final token = await _secureStorage.read(key: _kSecureJwt);
-      final refresh = await _secureStorage.read(key: _kSecureRefreshJwt);
-      return AuthTokens(token: token, refreshToken: refresh);
-    } catch (_) {
-      return const AuthTokens();
-    }
+    final token = await _safeRead(_kSecureJwt);
+    final refresh = await _safeRead(_kSecureRefreshJwt);
+    return AuthTokens(token: token, refreshToken: refresh);
   }
 
   @override
   Future<void> saveTokens(String? token, String? refreshToken) async {
-    try {
-      await _writeOrDelete(_kSecureJwt, token);
-      await _writeOrDelete(_kSecureRefreshJwt, refreshToken);
-    } catch (_) {
-      // Ignore keystore write errors on unsupported platforms.
-    }
+    await _writeOrDeleteIsolated(_kSecureJwt, token);
+    await _writeOrDeleteIsolated(_kSecureRefreshJwt, refreshToken);
   }
 
   @override
@@ -136,11 +130,24 @@ class DeviceSettingsStorage implements SettingsStorage {
     await saveTokens(null, null);
   }
 
-  Future<void> _writeOrDelete(String key, String? value) async {
-    if (value == null || value.isEmpty) {
-      await _secureStorage.delete(key: key);
-    } else {
-      await _secureStorage.write(key: key, value: value);
+  Future<String?> _safeRead(String key) async {
+    try {
+      return await _secureStorage.read(key: key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _writeOrDeleteIsolated(String key, String? value) async {
+    try {
+      if (value == null || value.isEmpty) {
+        await _secureStorage.delete(key: key);
+      } else {
+        await _secureStorage.write(key: key, value: value);
+      }
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 }
